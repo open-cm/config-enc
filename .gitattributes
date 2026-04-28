@@ -1,0 +1,5 @@
+# Force Linux line endings (LF) for all scripts and source files
+# This prevents the "bad interpreter: No such file or directory" error on Linux
+*.py text eol=lf
+*.rs text eol=lf
+*.sh text eol=lf

@@ -84,27 +84,34 @@ def fetch_node_facts(hostname: str) -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"Failed to read local fact file {local_fact_file}: {e}")
 
-    # 2. Fallback to PuppetDB
-    try:
-        host, port = get_puppetdb_config()
-        pdb = connect(host=host, port=port, ssl_verify=PUPPETDB_SSL_VERIFY)
-        facts_query = f'["=", "certname", "{hostname}"]'
-        facts = pdb.facts(query=facts_query)
+    # # 2. Fallback to PuppetDB
+    # try:
+    #     host, port = get_puppetdb_config()
+    #     pdb = connect(host=host, port=port, ssl_verify=PUPPETDB_SSL_VERIFY)
+    #     facts_query = f'["=", "certname", "{hostname}"]'
+    #     facts = pdb.facts(query=facts_query)
+    #     
+    #     fact_dict = {fact.name: fact.value for fact in facts}
+    #     if not fact_dict:
+    #         logger.warning(f"No facts found in PuppetDB for host: {hostname}")
+    #     else:
+    #         logger.info(f"Successfully retrieved facts from PuppetDB for {hostname}")
+    #         
+    #     return fact_dict
+    # except Exception as e:
+    #     if stale_facts is not None:
+    #         logger.warning(f"PuppetDB connection failed ({e}), using stale local cache for {hostname}")
+    #         return stale_facts
+    #         
+    #     logger.error(f"Failed to fetch facts from PuppetDB for {hostname}: {e}")
+    #     return {}
+
+    if stale_facts is not None:
+        logger.warning(f"Using stale local cache for {hostname} (PuppetDB fallback is disabled)")
+        return stale_facts
         
-        fact_dict = {fact.name: fact.value for fact in facts}
-        if not fact_dict:
-            logger.warning(f"No facts found in PuppetDB for host: {hostname}")
-        else:
-            logger.info(f"Successfully retrieved facts from PuppetDB for {hostname}")
-            
-        return fact_dict
-    except Exception as e:
-        if stale_facts is not None:
-            logger.warning(f"PuppetDB connection failed ({e}), using stale local cache for {hostname}")
-            return stale_facts
-            
-        logger.error(f"Failed to fetch facts from PuppetDB for {hostname}: {e}")
-        return {}
+    logger.error(f"No facts found for {hostname}")
+    return {}
 
 def determine_environment(facts: Dict[str, Any]) -> str:
     """

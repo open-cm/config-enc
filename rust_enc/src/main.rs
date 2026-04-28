@@ -144,39 +144,46 @@ fn fetch_node_facts(hostname: &str) -> Result<HashMap<String, serde_json::Value>
         }
     }
 
-    // Fallback to PuppetDB
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true)
-        .build()?;
-    
-    let query = format!("[\"=\", \"certname\", \"{}\"]", hostname);
-    let puppetdb_url = get_puppetdb_url();
-    let result = client.get(&puppetdb_url)
-        .query(&[("query", query)])
-        .send()
-        .and_then(|r| r.json::<Vec<serde_json::Value>>());
+    // // Fallback to PuppetDB
+    // let client = reqwest::blocking::Client::builder()
+    //     .timeout(Duration::from_secs(10))
+    //     .danger_accept_invalid_certs(true)
+    //     .build()?;
+    // 
+    // let query = format!("[\"=\", \"certname\", \"{}\"]", hostname);
+    // let puppetdb_url = get_puppetdb_url();
+    // let result = client.get(&puppetdb_url)
+    //     .query(&[("query", query)])
+    //     .send()
+    //     .and_then(|r| r.json::<Vec<serde_json::Value>>());
+    // 
+    // match result {
+    //     Ok(resp) => {
+    //         let mut fact_map = HashMap::new();
+    //         for fact in resp {
+    //             if let (Some(name), Some(value)) = (fact.get("name"), fact.get("value")) {
+    //                 if let Some(name_str) = name.as_str() {
+    //                     fact_map.insert(name_str.to_string(), value.clone());
+    //                 }
+    //             }
+    //         }
+    //         Ok(fact_map)
+    //     },
+    //     Err(e) => {
+    //         if let Some(stale) = stale_facts {
+    //             eprintln!("Warning: PuppetDB connection failed ({}), using stale local cache for {}", e, hostname);
+    //             Ok(stale)
+    //         } else {
+    //             Err(Box::new(e))
+    //         }
+    //     }
+    // }
 
-    match result {
-        Ok(resp) => {
-            let mut fact_map = HashMap::new();
-            for fact in resp {
-                if let (Some(name), Some(value)) = (fact.get("name"), fact.get("value")) {
-                    if let Some(name_str) = name.as_str() {
-                        fact_map.insert(name_str.to_string(), value.clone());
-                    }
-                }
-            }
-            Ok(fact_map)
-        },
-        Err(e) => {
-            if let Some(stale) = stale_facts {
-                eprintln!("Warning: PuppetDB connection failed ({}), using stale local cache for {}", e, hostname);
-                Ok(stale)
-            } else {
-                Err(Box::new(e))
-            }
-        }
+    if let Some(stale) = stale_facts {
+        eprintln!("Warning: Using stale local cache for {} (PuppetDB fallback is disabled)", hostname);
+        Ok(stale)
+    } else {
+        Err(format!("No facts found for {}", hostname).into())
     }
 }
 
