@@ -357,7 +357,7 @@ fn validate_classes(_env: &str, classes: Vec<String>, search_paths: Vec<PathBuf>
 
 fn output_yaml(classes: Vec<String>, environment: String) {
     let mut parameters = HashMap::new();
-    parameters.insert("enc_generated_at".to_string(), Utc::now().to_rfc3339());
+    parameters.insert("enc_generated_at".to_string(), Utc::now().timestamp().to_string());
 
     let output = EncOutput {
         classes,

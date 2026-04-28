@@ -326,7 +326,7 @@ def generate_enc_config(hostname: str) -> str:
         "classes": classes,
         "environment": env,
         "parameters": {
-            "enc_generated_at": datetime.now().isoformat()
+            "enc_generated_at": str(int(time.time()))
         }
     }
     
