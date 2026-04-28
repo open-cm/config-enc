@@ -13,8 +13,7 @@ from typing import Dict, Any, List, Optional
 from pypuppetdb import connect
 
 # --- Configuration ---
-PUPPETDB_HOST = os.getenv("PUPPETDB_HOST", "localhost")
-PUPPETDB_PORT = int(os.getenv("PUPPETDB_PORT", "8081"))
+PUPPETDB_CONF_PATH = "/etc/puppetlabs/puppet/puppetdb.conf"
 PUPPETDB_SSL_VERIFY = os.getenv("PUPPETDB_SSL_VERIFY", "False").lower() == "true"
 HOSTGROUPS_URL_TEMPLATE = "https://raw.githubusercontent.com/open-cm/hostgroups/refs/heads/{env}/hostgroups.yaml"
 BASE_ENV_PATH = "/etc/puppetlabs/code/environments"
@@ -32,6 +31,33 @@ logging.basicConfig(
 )
 logger = logging.getLogger("enc")
 
+def get_puppetdb_config():
+    """
+    Parses puppetdb.conf to dynamically find the server_urls.
+    Returns (host, port) tuple, defaulting to localhost:8081 if not found.
+    """
+    host = os.getenv("PUPPETDB_HOST", "localhost")
+    port = int(os.getenv("PUPPETDB_PORT", "8081"))
+    
+    if os.path.exists(PUPPETDB_CONF_PATH):
+        try:
+            with open(PUPPETDB_CONF_PATH, 'r') as f:
+                for line in f:
+                    match = re.match(r'^\s*server_urls\s*=\s*(.*)$', line, re.IGNORECASE)
+                    if match:
+                        urls = match.group(1).split(',')
+                        if urls:
+                            first_url = urls[0].strip()
+                            url_match = re.match(r'^https?://([^:]+):(\d+)', first_url)
+                            if url_match:
+                                host = url_match.group(1)
+                                port = int(url_match.group(2))
+                            break
+        except Exception as e:
+            logger.error(f"Failed to read {PUPPETDB_CONF_PATH}: {e}")
+            
+    return host, port
+
 def fetch_node_facts(hostname: str) -> Dict[str, Any]:
     """
     Retrieves facts for a specific host. 
@@ -39,26 +65,29 @@ def fetch_node_facts(hostname: str) -> Dict[str, Any]:
     Falls back to PuppetDB if local data is stale or missing.
     """
     local_fact_file = os.path.join(FACTS_CACHE_PATH, f"{hostname}.json")
+    stale_facts = None
     
     # 1. Try to load from local cache first
     if os.path.exists(local_fact_file):
         try:
             file_age = time.time() - os.path.getmtime(local_fact_file)
-            if file_age < MAX_FACT_AGE_SECONDS:
-                with open(local_fact_file, 'r') as f:
-                    data = json.load(f)
-                    # Puppet cached facts usually have a 'values' or 'facts' key
-                    facts = data.get('values') or data.get('facts') or data
+            with open(local_fact_file, 'r') as f:
+                data = json.load(f)
+                facts = data.get('values') or data.get('facts') or data
+                
+                if file_age < MAX_FACT_AGE_SECONDS:
                     logger.debug(f"Using fresh local facts for {hostname} (Age: {int(file_age)}s)")
                     return facts
-            else:
-                logger.info(f"Local facts for {hostname} are stale ({int(file_age)}s old). Querying PuppetDB...")
+                else:
+                    logger.info(f"Local facts for {hostname} are stale ({int(file_age)}s old). Querying PuppetDB...")
+                    stale_facts = facts
         except Exception as e:
             logger.warning(f"Failed to read local fact file {local_fact_file}: {e}")
 
     # 2. Fallback to PuppetDB
     try:
-        pdb = connect(host=PUPPETDB_HOST, port=PUPPETDB_PORT, ssl_verify=PUPPETDB_SSL_VERIFY)
+        host, port = get_puppetdb_config()
+        pdb = connect(host=host, port=port, ssl_verify=PUPPETDB_SSL_VERIFY)
         facts_query = f'["=", "certname", "{hostname}"]'
         facts = pdb.facts(query=facts_query)
         
@@ -70,9 +99,11 @@ def fetch_node_facts(hostname: str) -> Dict[str, Any]:
             
         return fact_dict
     except Exception as e:
+        if stale_facts is not None:
+            logger.warning(f"PuppetDB connection failed ({e}), using stale local cache for {hostname}")
+            return stale_facts
+            
         logger.error(f"Failed to fetch facts from PuppetDB for {hostname}: {e}")
-        # Final fallback: if PuppetDB fails, we might as well return the stale local facts 
-        # if they exist, rather than returning nothing.
         return {}
 
 def determine_environment(facts: Dict[str, Any]) -> str:
@@ -90,6 +121,11 @@ def fetch_hostgroup_definitions(environment: str) -> List[Dict[str, Any]]:
         response = requests.get(url, timeout=HTTP_TIMEOUT)
         response.raise_for_status()
         data = yaml.safe_load(response.text)
+        
+        # Handle YAML where the root is a dictionary containing a 'hostgroups' key
+        if isinstance(data, dict) and 'hostgroups' in data:
+            data = data['hostgroups']
+            
         if not isinstance(data, list):
             logger.error(f"Hostgroup data from {url} is not a list")
             return []
@@ -122,6 +158,10 @@ def compile_hostgroup_hierarchy(raw_hostgroups: List[Dict[str, Any]]) -> List[Di
             if parent_item:
                 if 'facts' in parent_item:
                     cumulative_facts.update(parent_item['facts'])
+                if 'fact_rules' in parent_item:
+                    for rule in parent_item['fact_rules']:
+                        if 'fact' in rule and 'value' in rule:
+                            cumulative_facts[rule['fact']] = rule['value']
                 if 'puppetclasses' in parent_item:
                     # Maintain order but avoid duplicates if necessary
                     for cls in parent_item['puppetclasses']:

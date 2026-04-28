@@ -18,10 +18,23 @@ const MAX_FACT_AGE_SECS: u64 = 3600;
 const HOSTGROUPS_URL_TEMPLATE: &str = "https://raw.githubusercontent.com/open-cm/hostgroups/refs/heads/{env}/hostgroups.yaml";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+struct FactRule {
+    fact: String,
+    operator: Option<String>,
+    value: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 struct Hostgroup {
     name: String,
     facts: Option<HashMap<String, serde_json::Value>>,
+    fact_rules: Option<Vec<FactRule>>,
     puppetclasses: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HostgroupsDoc {
+    hostgroups: Vec<Hostgroup>,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +184,11 @@ fn fetch_hostgroups(env: &str) -> Result<Vec<Hostgroup>, Box<dyn std::error::Err
     let url = HOSTGROUPS_URL_TEMPLATE.replace("{env}", env);
     let client = reqwest::blocking::Client::new();
     let resp = client.get(url).send()?.text()?;
+    
+    if let Ok(doc) = serde_yaml::from_str::<HostgroupsDoc>(&resp) {
+        return Ok(doc.hostgroups);
+    }
+    
     let hgs: Vec<Hostgroup> = serde_yaml::from_str(&resp)?;
     Ok(hgs)
 }
@@ -191,6 +209,11 @@ fn compile_hierarchy(raw_hgs: Vec<Hostgroup>) -> Vec<Hostgroup> {
                 if let Some(facts) = &parent.facts {
                     cumulative_facts.extend(facts.clone());
                 }
+                if let Some(rules) = &parent.fact_rules {
+                    for rule in rules {
+                        cumulative_facts.insert(rule.fact.clone(), rule.value.clone());
+                    }
+                }
                 if let Some(classes) = &parent.puppetclasses {
                     for cls in classes {
                         if seen_classes.insert(cls.clone()) {
@@ -204,6 +227,7 @@ fn compile_hierarchy(raw_hgs: Vec<Hostgroup>) -> Vec<Hostgroup> {
         compiled.push(Hostgroup {
             name: name.clone(),
             facts: Some(cumulative_facts),
+            fact_rules: None,
             puppetclasses: Some(cumulative_classes),
         });
     }
