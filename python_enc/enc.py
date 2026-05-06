@@ -10,64 +10,71 @@ import time
 import json
 from datetime import datetime
 from typing import Dict, Any, List, Optional
-from pypuppetdb import connect
+import uuid
 
-# --- Configuration ---
-PUPPETDB_CONF_PATH = "/etc/puppetlabs/puppet/puppetdb.conf"
-PUPPETDB_SSL_VERIFY = os.getenv("PUPPETDB_SSL_VERIFY", "False").lower() == "true"
-HOSTGROUPS_URL_TEMPLATE = "https://raw.githubusercontent.com/open-cm/hostgroups/refs/heads/{env}/hostgroups.yaml"
-BASE_ENV_PATH = "/etc/puppetlabs/code/environments"
-# Default Puppet global module path
-GLOBAL_BASEMODULEPATH = "/etc/puppetlabs/code/modules:/opt/puppetlabs/puppet/modules"
-FACTS_CACHE_PATH = "/opt/puppetlabs/server/data/puppetserver/server_data/facts"
-MAX_FACT_AGE_SECONDS = 3600  # 1 hour
-HTTP_TIMEOUT = 10  # seconds
+RUN_ID = uuid.uuid4().hex[:10]
 
 # --- Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    stream=sys.stderr
-)
 logger = logging.getLogger("enc")
+logger.setLevel(logging.INFO)
 
-def get_puppetdb_config():
+def load_config() -> Dict[str, Any]:
     """
-    Parses puppetdb.conf to dynamically find the server_urls.
-    Returns (host, port) tuple, defaulting to localhost:8081 if not found.
+    Loads configuration from enc.yaml located in the same directory as this script.
+    Falls back to defaults if the file does not exist or fails to parse.
     """
-    host = os.getenv("PUPPETDB_HOST", "localhost")
-    port = int(os.getenv("PUPPETDB_PORT", "8081"))
+    defaults = {
+        "base_env_path": "/etc/puppetlabs/code/environments",
+        "global_basemodulepath": "/etc/puppetlabs/code/modules:/opt/puppetlabs/puppet/modules",
+        "facts_cache_path": "/opt/puppetlabs/server/data/puppetserver/server_data/facts",
+        "max_fact_age_secs": 3600,
+        "hostgroups_url_template": "https://raw.githubusercontent.com/open-cm/hostgroups/refs/heads/{env}/hostgroups.yaml",
+        "http_timeout": 10
+    }
     
-    if os.path.exists(PUPPETDB_CONF_PATH):
+    exe_dir = os.path.dirname(os.path.abspath(__file__))
+    config_path = os.path.join(exe_dir, "enc.yaml")
+    
+    if os.path.exists(config_path):
         try:
-            with open(PUPPETDB_CONF_PATH, 'r') as f:
-                for line in f:
-                    match = re.match(r'^\s*server_urls\s*=\s*(.*)$', line, re.IGNORECASE)
-                    if match:
-                        urls = match.group(1).split(',')
-                        if urls:
-                            first_url = urls[0].strip()
-                            url_match = re.match(r'^https?://([^:]+):(\d+)', first_url)
-                            if url_match:
-                                host = url_match.group(1)
-                                port = int(url_match.group(2))
-                            break
+            with open(config_path, 'r') as f:
+                loaded = yaml.safe_load(f)
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
         except Exception as e:
-            logger.error(f"Failed to read {PUPPETDB_CONF_PATH}: {e}")
+            logger.warning(f"Failed to read {config_path}: {e}. Using defaults.")
             
-    return host, port
+    return defaults
+
+# Global config loaded once
+CONFIG = load_config()
+
+# Configure logging
+log_file = CONFIG.get("log_file")
+if log_file:
+    formatter = logging.Formatter(f'%(asctime)s - %(levelname)s - [{RUN_ID}] %(message)s')
+    log_dir = os.path.dirname(log_file)
+    if log_dir and not os.path.exists(log_dir):
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except Exception:
+            pass
+    try:
+        fh = logging.FileHandler(log_file)
+        fh.setFormatter(formatter)
+        logger.addHandler(fh)
+    except Exception:
+        pass
+else:
+    logger.addHandler(logging.NullHandler())
 
 def fetch_node_facts(hostname: str) -> Dict[str, Any]:
     """
-    Retrieves facts for a specific host. 
-    Prioritizes local cached files if they are fresh (less than 1 hour old).
-    Falls back to PuppetDB if local data is stale or missing.
+    Retrieves facts for a specific host from the local Puppet Server cache. 
     """
-    local_fact_file = os.path.join(FACTS_CACHE_PATH, f"{hostname}.json")
+    local_fact_file = os.path.join(CONFIG["facts_cache_path"], f"{hostname}.json")
     stale_facts = None
     
-    # 1. Try to load from local cache first
     if os.path.exists(local_fact_file):
         try:
             file_age = time.time() - os.path.getmtime(local_fact_file)
@@ -75,36 +82,14 @@ def fetch_node_facts(hostname: str) -> Dict[str, Any]:
                 data = json.load(f)
                 facts = data.get('values') or data.get('facts') or data
                 
-                if file_age < MAX_FACT_AGE_SECONDS:
+                if file_age < CONFIG["max_fact_age_secs"]:
                     logger.debug(f"Using fresh local facts for {hostname} (Age: {int(file_age)}s)")
                     return facts
                 else:
-                    logger.info(f"Local facts for {hostname} are stale ({int(file_age)}s old). Querying PuppetDB...")
+                    logger.info(f"Local facts for {hostname} are stale ({int(file_age)}s old).")
                     stale_facts = facts
         except Exception as e:
             logger.warning(f"Failed to read local fact file {local_fact_file}: {e}")
-
-    # # 2. Fallback to PuppetDB
-    # try:
-    #     host, port = get_puppetdb_config()
-    #     pdb = connect(host=host, port=port, ssl_verify=PUPPETDB_SSL_VERIFY)
-    #     facts_query = f'["=", "certname", "{hostname}"]'
-    #     facts = pdb.facts(query=facts_query)
-    #     
-    #     fact_dict = {fact.name: fact.value for fact in facts}
-    #     if not fact_dict:
-    #         logger.warning(f"No facts found in PuppetDB for host: {hostname}")
-    #     else:
-    #         logger.info(f"Successfully retrieved facts from PuppetDB for {hostname}")
-    #         
-    #     return fact_dict
-    # except Exception as e:
-    #     if stale_facts is not None:
-    #         logger.warning(f"PuppetDB connection failed ({e}), using stale local cache for {hostname}")
-    #         return stale_facts
-    #         
-    #     logger.error(f"Failed to fetch facts from PuppetDB for {hostname}: {e}")
-    #     return {}
 
     if stale_facts is not None:
         logger.warning(f"Using stale local cache for {hostname} (PuppetDB fallback is disabled)")
@@ -122,12 +107,46 @@ def determine_environment(facts: Dict[str, Any]) -> str:
 def fetch_hostgroup_definitions(environment: str) -> List[Dict[str, Any]]:
     """
     Downloads hostgroup definitions from the central repository.
+    Caches the file locally and falls back to the cache if the network is unavailable.
     """
-    url = HOSTGROUPS_URL_TEMPLATE.format(env=environment)
+    url = CONFIG["hostgroups_url_template"].format(env=environment)
+    
+    # Define local cache path alongside this executable
+    exe_dir = os.path.dirname(os.path.abspath(__file__))
+    cache_file = os.path.join(exe_dir, f"hostgroups_{environment}.yaml")
+    
+    content = ""
+    
     try:
-        response = requests.get(url, timeout=HTTP_TIMEOUT)
+        response = requests.get(url, timeout=CONFIG.get("http_timeout", 10))
         response.raise_for_status()
-        data = yaml.safe_load(response.text)
+        content = response.text
+        
+        # Save to cache
+        try:
+            with open(cache_file, 'w') as f:
+                f.write(content)
+        except Exception as e:
+            logger.warning(f"Failed to write hostgroups cache to {cache_file}: {e}")
+            
+    except requests.RequestException as e:
+        logger.warning(f"Failed to fetch hostgroups from network: {e}")
+        
+    if not content:
+        if os.path.exists(cache_file):
+            logger.info("Using locally cached hostgroups file.")
+            try:
+                with open(cache_file, 'r') as f:
+                    content = f.read()
+            except Exception as e:
+                logger.error(f"Failed to read cached hostgroups: {e}")
+                return []
+        else:
+            logger.error(f"Could not fetch hostgroups and no cache exists for env: {environment}")
+            return []
+            
+    try:
+        data = yaml.safe_load(content)
         
         # Handle YAML where the root is a dictionary containing a 'hostgroups' key
         if isinstance(data, dict) and 'hostgroups' in data:
@@ -137,9 +156,6 @@ def fetch_hostgroup_definitions(environment: str) -> List[Dict[str, Any]]:
             logger.error(f"Hostgroup data from {url} is not a list")
             return []
         return data
-    except requests.RequestException as e:
-        logger.error(f"Failed to fetch hostgroups from {url}: {e}")
-        return []
     except yaml.YAMLError as e:
         logger.error(f"Failed to parse hostgroup YAML from {url}: {e}")
         return []
@@ -149,7 +165,6 @@ def compile_hostgroup_hierarchy(raw_hostgroups: List[Dict[str, Any]]) -> List[Di
     Processes hostgroups to handle inheritance (cumulative facts and classes).
     Assumes hierarchy is defined by '/' in names (e.g., 'web/frontend').
     """
-    # Index by name for fast lookup
     hg_map = {item['name']: item for item in raw_hostgroups}
     compiled_groups = []
 
@@ -157,7 +172,6 @@ def compile_hostgroup_hierarchy(raw_hostgroups: List[Dict[str, Any]]) -> List[Di
         cumulative_facts = {}
         cumulative_classes = []
         
-        # Split hierarchy: 'a/b/c' -> ['a', 'a/b', 'a/b/c']
         parts = name.split('/')
         for i in range(1, len(parts) + 1):
             parent_name = '/'.join(parts[:i])
@@ -170,7 +184,6 @@ def compile_hostgroup_hierarchy(raw_hostgroups: List[Dict[str, Any]]) -> List[Di
                         if 'fact' in rule and 'value' in rule:
                             cumulative_facts[rule['fact']] = rule['value']
                 if 'puppetclasses' in parent_item:
-                    # Maintain order but avoid duplicates if necessary
                     for cls in parent_item['puppetclasses']:
                         if cls not in cumulative_classes:
                             cumulative_classes.append(cls)
@@ -203,14 +216,12 @@ def resolve_node_classes(processed_hostgroups: List[Dict[str, Any]], node_facts:
                 match_all = False
                 break
 
-            # Handle boolean logic in patterns
             if isinstance(pattern, str) and pattern.lower() in ['true', 'false']:
                 expected_bool = pattern.lower() == 'true'
                 if bool(node_value) != expected_bool:
                     match_all = False
                     break
             else:
-                # Regular expression match
                 if not re.match(str(pattern), str(node_value)):
                     match_all = False
                     break
@@ -230,17 +241,15 @@ def get_module_paths(environment: str) -> List[str]:
     Directly parses environment.conf to find the modulepath.
     Falls back to defaults if the file or setting is missing.
     """
-    env_dir = os.path.join(BASE_ENV_PATH, environment)
+    env_dir = os.path.join(CONFIG["base_env_path"], environment)
     env_conf_path = os.path.join(env_dir, "environment.conf")
     
-    # Default Puppet behavior if no environment.conf exists
-    paths_raw = f"modules:{GLOBAL_BASEMODULEPATH}"
+    paths_raw = f"modules:{CONFIG['global_basemodulepath']}"
     
     if os.path.exists(env_conf_path):
         try:
             with open(env_conf_path, 'r') as f:
                 for line in f:
-                    # Look for 'modulepath = ...' (case-insensitive, optional spaces)
                     match = re.match(r'^\s*modulepath\s*=\s*(.*)$', line, re.IGNORECASE)
                     if match:
                         paths_raw = match.group(1).strip()
@@ -248,18 +257,15 @@ def get_module_paths(environment: str) -> List[str]:
         except Exception as e:
             logger.error(f"Error reading {env_conf_path}: {e}")
 
-    # Resolve variables like $basemodulepath
-    paths_raw = paths_raw.replace("$basemodulepath", GLOBAL_BASEMODULEPATH)
-    paths_raw = paths_raw.replace("${basemodulepath}", GLOBAL_BASEMODULEPATH)
+    paths_raw = paths_raw.replace("$basemodulepath", CONFIG["global_basemodulepath"])
+    paths_raw = paths_raw.replace("${basemodulepath}", CONFIG["global_basemodulepath"])
     
-    # Convert to absolute paths and filter empty strings
     resolved_paths = []
     for path in paths_raw.split(':'):
         path = path.strip()
         if not path:
             continue
         if not os.path.isabs(path):
-            # Paths in environment.conf are relative to the environment root
             path = os.path.normpath(os.path.join(env_dir, path))
         resolved_paths.append(path)
         
@@ -270,8 +276,6 @@ def validate_class_manifests(environment: str, classes: List[str]) -> List[str]:
     Verifies that the resolved classes actually exist on the Puppet Master by checking the resolved modulepath.
     """
     valid_classes = []
-    
-    # Dynamically discover search paths for this environment
     search_paths = get_module_paths(environment)
     logger.debug(f"Searching for classes in: {search_paths}")
     
@@ -280,10 +284,8 @@ def validate_class_manifests(environment: str, classes: List[str]) -> List[str]:
         module_name = parts[0]
         
         if len(parts) > 1:
-            # Subclasses: profile::web::server -> profile/manifests/web/server.pp
             relative_path = os.path.join(module_name, "manifests", *parts[1:]) + ".pp"
         else:
-            # Main class: apache -> apache/manifests/init.pp
             relative_path = os.path.join(module_name, "manifests", "init.pp")
             
         found = False
@@ -307,8 +309,6 @@ def generate_enc_config(hostname: str) -> str:
     """
     facts = fetch_node_facts(hostname)
     if not facts:
-        # Fallback if no facts are found (e.g., first run)
-        # We might still want to return a basic environment.
         return yaml.dump({"classes": [], "environment": "production"})
 
     env = determine_environment(facts)
@@ -317,9 +317,7 @@ def generate_enc_config(hostname: str) -> str:
     
     classes = resolve_node_classes(compiled_hgs, facts)
     
-    # Optional: Filter by disk existence if running on the Puppet Master
-    # Set this check via environment variable or context
-    if os.path.exists("/etc/puppetlabs/code/environments"):
+    if os.path.exists(CONFIG["base_env_path"]):
         classes = validate_class_manifests(env, classes)
     
     enc_data = {

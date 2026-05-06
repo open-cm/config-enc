@@ -1,0 +1,10 @@
+# Sample configuration file for the Puppet External Node Classifier (ENC)
+# Place this file in the same directory as the ENC executable for it to use these values.
+# If omitted, the ENC falls back to the defaults shown below.
+
+base_env_path: "/etc/puppetlabs/code/environments"
+global_basemodulepath: "/etc/puppetlabs/code/modules:/opt/puppetlabs/puppet/modules"
+facts_cache_path: "/opt/puppetlabs/server/data/puppetserver/server_data/facts"
+max_fact_age_secs: 3600
+hostgroups_url_template: "https://raw.githubusercontent.com/open-cm/hostgroups/refs/heads/{env}/hostgroups.yaml"
+# log_file: "/var/log/puppetlabs/enc/enc.log"
